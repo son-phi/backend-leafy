@@ -62,6 +62,10 @@ from torchvision import transforms
 
 sys.path.insert(0, str(API_DIR))
 import disease_pipeline as dp
+import prototypes as proto
+
+PROTO_DIR = Path(os.environ.get("PROTO_DIR", WORKSPACE_DIR / "prototypes"))
+PROTOS: "proto.PrototypeStore | None" = None
 
 # ---- tối ưu CPU ----
 N_THREADS = int(os.environ.get("TORCH_THREADS", os.cpu_count() or 1))
@@ -98,6 +102,7 @@ class PredictionItem(BaseModel):
     species: str
     confidence: float
     percent: float
+    source: str = "model"        # "prototype" = loài mới nhận diện bằng ảnh mẫu
 
 
 class PredictionResponse(BaseModel):
@@ -308,46 +313,47 @@ class HouseplantPredictor:
 
         return cls(backbone, head, labels, device, image_size)
 
+    def embed(self, image: Image.Image, flip: bool = False) -> torch.Tensor:
+        """Vector đặc trưng DINOv2 (1×1024, fp32) – dùng cho cả lớp phân loại và nguyên mẫu loài mới."""
+        if flip:
+            image = ImageOps.mirror(image)
+        image_tensor = self.transform(image).unsqueeze(0).to(device=self.device, dtype=self.backbone_dtype)
+        with INFER_LOCK, torch.inference_mode():
+            set_threads()
+            return self.backbone(image_tensor).float()
+
     def predict(
         self,
         image: Image.Image,
         filename: str | None,
         top_k: int,
     ) -> PredictionResponse:
-        image_tensor = self.transform(image).unsqueeze(0).to(
-            device=self.device,
-            dtype=self.backbone_dtype,
-        )
+        features = self.embed(image)
+        with torch.inference_mode():
+            probabilities = torch.softmax(self.head(features), dim=1)[0].cpu().numpy()
 
-        with INFER_LOCK, torch.inference_mode():
-            set_threads()
-            features = self.backbone(image_tensor).float()
-            probabilities = torch.softmax(self.head(features), dim=1)[0]
-            top_probabilities, top_indices = torch.topk(
-                probabilities,
-                min(top_k, len(self.labels)),
-            )
+        # Loài mới (admin thêm bằng ảnh mẫu): so cosine với nguyên mẫu rồi gộp, không cần train lại
+        matches = PROTOS.match(features[0].cpu().numpy()) if PROTOS is not None else []
+        ranked = proto.merge(probabilities, self.labels, matches, top_k)
 
         predictions = [
             PredictionItem(
                 rank=rank,
-                species=self.labels[int(class_id)],
-                confidence=round(float(probability), 4),
-                percent=round(float(probability) * 100, 2),
+                species=label,
+                confidence=round(prob, 4),
+                percent=round(prob * 100, 2),
+                source=source,
             )
-            for rank, (probability, class_id) in enumerate(
-                zip(top_probabilities.tolist(), top_indices.tolist()),
-                start=1,
-            )
+            for rank, (label, prob, source) in enumerate(ranked, start=1)
         ]
-        top_class_id = int(top_indices[0].item())
+        top_label = ranked[0][0]
         return PredictionResponse(
             success=True,
             filename=filename,
             predictions=predictions,
-            id=top_class_id,
-            label=self.labels[top_class_id],
-            confidence=float(top_probabilities[0].item()),
+            id=self.labels.index(top_label) if top_label in self.labels else -1,
+            label=top_label,
+            confidence=float(ranked[0][1]),
         )
 
 
@@ -457,6 +463,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     t0 = time.time()
     set_threads()
     app.state.predictor = HouseplantPredictor.load()
+    global PROTOS
+    PROTOS = proto.PrototypeStore(PROTO_DIR)
+    print(f"Loài mới (nguyên mẫu): {len(PROTOS.labels)} | {PROTO_DIR}")
     app.state.disease_info = load_disease_pipeline()
     print("Disease pipeline:", app.state.disease_info)
     dummy = Image.new("RGB", (640, 480), (60, 140, 60))     # chạy nóng: request đầu tiên không bị chậm
@@ -597,8 +606,10 @@ def get_species() -> dict[str, object]:
     predictor: HouseplantPredictor = app.state.predictor
     return {
         "success": True,
-        "species_count": len(predictor.labels),
-        "species": predictor.labels,
+        "species_count": len(predictor.labels) + len(PROTOS.labels),
+        "species": predictor.labels + PROTOS.labels,
+        "model_species": predictor.labels,
+        "prototype_species": PROTOS.labels,
     }
 
 
@@ -636,6 +647,97 @@ def predict_url(data: URLRequest) -> PredictionResponse:
     image = decode_image(contents)
     filename = Path(urlsplit(url).path).name or None
     return predictor.predict(image, filename, data.top_k)
+
+
+# ============================================================
+# LOÀI MỚI KHÔNG CẦN TRAIN LẠI: đăng ký ảnh mẫu → nguyên mẫu
+# ============================================================
+from fastapi import Form, Header
+
+ADMIN_KEY = os.environ.get("LEAFY_ADMIN_KEY", "").strip()
+
+
+def require_admin(request: Request, x_admin_key: str) -> None:
+    """Có LEAFY_ADMIN_KEY → bắt buộc header X-Admin-Key. Không đặt → chỉ cho gọi từ chính máy chủ (127.0.0.1)."""
+    if ADMIN_KEY:
+        if x_admin_key != ADMIN_KEY:
+            raise HTTPException(status_code=403, detail="Thiếu hoặc sai X-Admin-Key")
+        return
+    local = request.client is not None and request.client.host in ("127.0.0.1", "::1")
+    if not local or request.headers.get("x-forwarded-for"):
+        raise HTTPException(status_code=403, detail="Đặt LEAFY_ADMIN_KEY để quản lý loài mới từ xa")
+
+
+def _embed_many(predictor: "HouseplantPredictor", images: list[Image.Image]) -> "proto.np.ndarray":
+    rows = []
+    for img in images:
+        rows.append(predictor.embed(img)[0].cpu().numpy())
+        rows.append(predictor.embed(img, flip=True)[0].cpu().numpy())   # thêm ảnh lật ngang: tập mẫu đa dạng hơn
+    return proto.np.stack(rows)
+
+
+@app.post("/species/enroll")
+async def enroll_species(
+    request: Request,
+    label: str = Form(..., description="Đúng giá trị aiLabel của loài trên Firestore"),
+    files: list[UploadFile] = File(default=[]),
+    urls: str = Form("", description="Tuỳ chọn: link ảnh HTTPS, mỗi dòng 1 link"),
+    replace: bool = Form(False, description="true: thay toàn bộ ảnh mẫu cũ; false: thêm vào"),
+    x_admin_key: str = Header(""),
+) -> dict[str, object]:
+    """Thêm loài mới (hoặc bổ sung ảnh mẫu) mà không huấn luyện lại model."""
+    require_admin(request, x_admin_key)
+    predictor: HouseplantPredictor = app.state.predictor
+    label = label.strip()
+    if not proto.LABEL_RE.match(label):
+        raise HTTPException(status_code=400, detail="label chỉ gồm chữ không dấu, số, khoảng trắng, _ . - ' ( )")
+    if label in predictor.labels:
+        raise HTTPException(status_code=409, detail="Loài này model đã nhận diện được, không cần ảnh mẫu")
+
+    images: list[Image.Image] = []
+    try:
+        for f in files:
+            images.append(await read_upload(f))
+    finally:
+        for f in files:
+            await f.close()
+    for url in [u.strip() for u in urls.splitlines() if u.strip()]:
+        contents = await run_in_threadpool(download_public_image, url)
+        images.append(decode_image(contents))
+    have = 0 if replace else PROTOS.meta.get(label, {}).get("shots", 0) // 2
+    if len(images) + have < proto.MIN_SHOTS:
+        raise HTTPException(status_code=400, detail=f"Cần ít nhất {proto.MIN_SHOTS} ảnh mẫu")
+
+    t0 = time.time()
+    emb = await run_in_threadpool(_embed_many, predictor, images)
+    info = PROTOS.enroll(label, emb, replace=replace, source="admin")
+    # Kiểm tra nhanh: nguyên mẫu mới có quá giống loài đã có? (dễ nhận nhầm)
+    others = [m for m in PROTOS.match(emb.mean(0)) if m[0] != label][:1]
+    with torch.inference_mode():
+        head = torch.softmax(predictor.head(torch.from_numpy(emb).to(predictor.device)), 1).mean(0)
+    hp, hi = torch.max(head, 0)
+    warnings_ = []
+    if info["cohesion"] < 0.6:
+        warnings_.append("Ảnh mẫu khác nhau nhiều (cohesion < 0,6): nên chọn ảnh rõ cây, cùng một loài")
+    if float(hp) > 0.6:
+        warnings_.append(f"Ảnh mẫu giống loài có sẵn '{predictor.labels[int(hi)]}' ({float(hp) * 100:.0f}%): dễ nhầm")
+    if others and others[0][1] > 0.85:
+        warnings_.append(f"Rất giống loài mới '{others[0][0]}' (cosine {others[0][1]:.2f})")
+    return {"success": True, "species": info, "images": len(images), "warnings": warnings_,
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+@app.get("/species/prototypes")
+def list_prototypes() -> dict[str, object]:
+    return {"success": True, "min_sim": proto.MIN_SIM, "species": PROTOS.all()}
+
+
+@app.delete("/species/prototypes/{label}")
+def delete_prototype(label: str, request: Request, x_admin_key: str = Header("")) -> dict[str, object]:
+    require_admin(request, x_admin_key)
+    if not PROTOS.remove(label):
+        raise HTTPException(status_code=404, detail="Không có loài mới này")
+    return {"success": True, "label": label}
 
 
 # ============================================================

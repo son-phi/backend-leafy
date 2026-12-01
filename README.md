@@ -68,3 +68,22 @@ $env:LEAFY_API_KEY = "mot-chuoi-bi-mat"
 
 Khi bật, mọi request trừ `/`, `/health`, `/docs` phải gửi header `X-API-Key: mot-chuoi-bi-mat`, nếu không server trả 401.
 Không đặt biến thì không kiểm tra khóa (chạy như cũ).
+
+## Thêm loài mới không cần train lại (ảnh mẫu → nguyên mẫu)
+Backbone DINOv2 và lớp phân loại 47 loài giữ nguyên. Với loài mới, server tính vector đặc trưng của 5–20 ảnh mẫu
+(thêm bản lật ngang), lưu vào `D:\DATN\prototypes\` (đổi bằng `PROTO_DIR`). Khi nhận diện, `/predict` và `/analyze`
+so cosine ảnh với các nguyên mẫu rồi gộp vào kết quả; mục của loài mới có `"source": "prototype"`.
+
+| Method | Path | Ghi chú |
+|---|---|---|
+| POST | `/species/enroll` | form-data: `label` (= `aiLabel` của loài trên Firestore), `files` (nhiều ảnh) và/hoặc `urls` (mỗi dòng 1 link HTTPS), `replace=true` để thay ảnh mẫu cũ |
+| GET | `/species/prototypes` | Danh sách loài mới, số mẫu, `cohesion` (< 0,6: ảnh mẫu lẫn lộn) |
+| DELETE | `/species/prototypes/{label}` | Xóa loài mới |
+
+Quyền: đặt `LEAFY_ADMIN_KEY` thì phải gửi header `X-Admin-Key`; không đặt thì chỉ gọi được từ chính máy chủ.
+```powershell
+curl.exe -X POST http://127.0.0.1:8000/species/enroll -F "label=Alocasia zebrina" -F "files=@a1.jpg" -F "files=@a2.jpg" -F "files=@a3.jpg"
+```
+Ngưỡng: `PROTO_MIN_SIM` (mặc định 0.55, cosine cho xác suất 50 %), `PROTO_TEMP` (0.04). Đo và chọn ngưỡng trên ảnh thật:
+`.venv\Scripts\python eval_prototypes.py D:\DATN\new_species --shots 5 --known D:\DATN\known_samples`
+(mỗi thư mục con = 1 loài). Trên CPU mỗi ảnh mẫu mất khoảng 10–15 s.
