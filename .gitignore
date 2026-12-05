@@ -43,3 +43,6 @@ dist/
 *.ckpt
 uploads/
 data/
+
+.venv-chat/
+!.env.example
